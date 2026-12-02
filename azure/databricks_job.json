@@ -1,0 +1,42 @@
+{
+  "name": "ipl-pipeline",
+  "max_concurrent_runs": 1,
+  "schedule": {
+    "quartz_cron_expression": "0 0 2 * * ?",
+    "timezone_id": "Asia/Kolkata",
+    "pause_status": "PAUSED"
+  },
+  "tasks": [
+    {
+      "task_key": "ipl_pipeline",
+      "python_wheel_task": {
+        "package_name": "ipl_pipeline",
+        "entry_point": "ipl-pipeline",
+        "parameters": ["--stage", "all"]
+      },
+      "libraries": [
+        { "whl": "dbfs:/FileStore/wheels/ipl_pipeline-0.1.0-py3-none-any.whl" }
+      ],
+      "new_cluster": {
+        "spark_version": "15.4.x-scala2.12",
+        "node_type_id": "Standard_DS3_v2",
+        "num_workers": 2,
+        "spark_conf": {
+          "fs.azure.account.auth.type.<storage-account>.dfs.core.windows.net": "OAuth",
+          "fs.azure.account.oauth.provider.type.<storage-account>.dfs.core.windows.net": "org.apache.hadoop.fs.azurebfs.oauth2.ClientCredsTokenProvider",
+          "fs.azure.account.oauth2.client.id.<storage-account>.dfs.core.windows.net": "{{secrets/ipl/sp-client-id}}",
+          "fs.azure.account.oauth2.client.secret.<storage-account>.dfs.core.windows.net": "{{secrets/ipl/sp-client-secret}}",
+          "fs.azure.account.oauth2.client.endpoint.<storage-account>.dfs.core.windows.net": "https://login.microsoftonline.com/<tenant-id>/oauth2/token"
+        },
+        "spark_env_vars": {
+          "IPL_ENV": "azure",
+          "AZURE_STORAGE_ACCOUNT": "<storage-account>",
+          "JIRA_BASE_URL": "https://<yourorg>.atlassian.net",
+          "JIRA_EMAIL": "<you@example.com>",
+          "JIRA_PROJECT_KEY": "IPL",
+          "JIRA_API_TOKEN": "{{secrets/ipl/jira-api-token}}"
+        }
+      }
+    }
+  ]
+}
