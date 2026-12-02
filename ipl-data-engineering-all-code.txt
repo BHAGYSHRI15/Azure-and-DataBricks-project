@@ -1,0 +1,1723 @@
+
+################################################################
+# FILE: .env.example
+################################################################
+# Local run needs nothing. These are for Azure / Jira.
+IPL_ENV=local            # or: azure
+# AZURE_STORAGE_ACCOUNT=iplatalake123
+# Only when running Spark outside Databricks:
+# AZURE_TENANT_ID=
+# AZURE_CLIENT_ID=
+# AZURE_CLIENT_SECRET=
+
+JIRA_BASE_URL=https://yourorg.atlassian.net
+JIRA_EMAIL=you@example.com
+JIRA_API_TOKEN=
+JIRA_PROJECT_KEY=IPL
+
+################################################################
+# FILE: .github/workflows/ci.yml
+################################################################
+name: ci
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e ".[dev]"
+      - run: pytest -q
+      - name: End-to-end smoke test on synthetic data
+        run: |
+          python -m ipl.sample_data --out data/raw
+          python -m ipl.run_pipeline --stage all
+
+################################################################
+# FILE: .gitignore
+################################################################
+data/
+.env
+__pycache__/
+*.egg-info/
+dist/
+build/
+spark-warehouse/
+metastore_db/
+derby.log
+.pytest_cache/
+
+################################################################
+# FILE: README.md
+################################################################
+# IPL Data Engineering: Spark + Azure + Jira
+
+An end-to-end medallion pipeline for IPL ball-by-ball analysis.
+
+```
+ raw CSVs (matches, deliveries)
+        │  Azure Data Lake Gen2  (containers: raw → bronze → silver → gold, + quarantine)
+        ▼
+  BRONZE  typed read, lineage columns                       ┐
+  SILVER  clean, rename franchises, validate, enrich        │ PySpark on Azure Databricks
+  DQ      uniqueness, referential, ball-count, quarantine % │ (Delta tables; Parquet locally)
+  GOLD    8 analytics marts                                 ┘
+        │                                    │
+        ▼                                    ▼ on any stage failure
+  Databricks SQL / Power BI              Jira bug (one open ticket per stage; repeats add a comment)
+```
+
+**Jira's role:** (1) `python -m ipl.jira_seed --apply` creates the project backlog (5 epics, 17 stories); (2) the pipeline opens or updates a Bug automatically when a stage fails.
+
+## Gold marts
+
+| Table | Answers |
+|---|---|
+| `batting_leaderboard` | Runs, strike rate, average, 4s/6s, rank per season |
+| `bowling_leaderboard` | Wickets, economy, average, strike rate, rank per season |
+| `team_season_summary` | Wins, win %, toss wins, batting-first record |
+| `phase_run_rate` | Powerplay / middle / death run rate and wickets lost by team |
+| `toss_impact` | Does winning the toss win the match, by decision |
+| `venue_stats` | Average first-innings score, chase win % per ground |
+| `head_to_head` | Team vs team record |
+| `player_of_match_leaders` | Award counts |
+
+Cricket rules encoded in Silver: balls faced exclude wides; legal balls exclude wides and no-balls; bowler runs exclude byes, leg byes and penalty runs; run outs, retired and similar dismissals aren't credited to the bowler; super overs are excluded from season stats.
+
+## Run locally
+
+```bash
+pip install -e ".[dev]"            # needs Java 11/17 for Spark
+python -m ipl.sample_data --out data/raw     # synthetic data; or drop in the real matches.csv / deliveries.csv
+python -m ipl.run_pipeline --stage all       # bronze → silver → dq → gold  (outputs under data/)
+pytest
+```
+
+`data/raw` expects the Kaggle "IPL complete dataset" layout (columns listed in `src/ipl/schemas.py`). The generator is **synthetic**, so don't read its statistics as real cricket.
+
+## Deploy on Azure
+
+1. `SA=<uniquename> KV=<uniquename> JIRA_API_TOKEN=... ./azure/provision.sh` creates the resource group, ADLS Gen2 with the five containers, a Databricks workspace, Key Vault and a service principal.
+2. Create a Databricks secret scope `ipl` (keys `sp-client-id`, `sp-client-secret`, `jira-api-token`).
+3. Upload the raw CSVs to the `raw` container.
+4. `python -m build`, upload the wheel to DBFS, fill in the placeholders in `azure/databricks_job.json`, create the job (it starts paused; daily 02:00 IST schedule).
+
+## Jira setup
+
+```bash
+export JIRA_BASE_URL=https://yourorg.atlassian.net JIRA_EMAIL=you@example.com \
+       JIRA_API_TOKEN=... JIRA_PROJECT_KEY=IPL
+python -m ipl.jira_seed            # dry run
+python -m ipl.jira_seed --apply    # create epics + stories
+```
+Stories are linked to epics via the `parent` field; if your project uses the legacy "Epic Link" field, adjust `apply_plan`.
+
+## Design notes and limits
+
+- **Full refresh** each run (the dataset is small). To go incremental, switch `write_table` to a Delta `MERGE` on `(match_id, inning, over, ball)` and filter Bronze on `_ingested_at`.
+- **DQ gate before Gold**: a failing check stops the run before marts are republished, so dashboards keep the last good data.
+- **Unity Catalog**: `input_file_name()` in Bronze isn't supported there; swap for `_metadata.file_path`.
+- **Runtime version** in `databricks_job.json` (`15.4.x-scala2.12`) may need bumping to a current LTS.
+
+## Verification status
+
+The synthetic-data generator, Jira payload/seeding/failure-reporting logic and team-name mapping have unit tests that pass. The Spark jobs (`bronze`, `silver`, `gold`, `dq`) and the Azure/Databricks files were written but **not executed** in the environment this was built in (no PySpark or Azure access). `tests/test_spark_transforms.py` and the CI smoke test exercise them the first time you run them with PySpark installed, so expect to fix small issues on first run.
+
+################################################################
+# FILE: azure/databricks_job.json
+################################################################
+{
+  "name": "ipl-pipeline",
+  "max_concurrent_runs": 1,
+  "schedule": {
+    "quartz_cron_expression": "0 0 2 * * ?",
+    "timezone_id": "Asia/Kolkata",
+    "pause_status": "PAUSED"
+  },
+  "tasks": [
+    {
+      "task_key": "ipl_pipeline",
+      "python_wheel_task": {
+        "package_name": "ipl_pipeline",
+        "entry_point": "ipl-pipeline",
+        "parameters": ["--stage", "all"]
+      },
+      "libraries": [
+        { "whl": "dbfs:/FileStore/wheels/ipl_pipeline-0.1.0-py3-none-any.whl" }
+      ],
+      "new_cluster": {
+        "spark_version": "15.4.x-scala2.12",
+        "node_type_id": "Standard_DS3_v2",
+        "num_workers": 2,
+        "spark_conf": {
+          "fs.azure.account.auth.type.<storage-account>.dfs.core.windows.net": "OAuth",
+          "fs.azure.account.oauth.provider.type.<storage-account>.dfs.core.windows.net": "org.apache.hadoop.fs.azurebfs.oauth2.ClientCredsTokenProvider",
+          "fs.azure.account.oauth2.client.id.<storage-account>.dfs.core.windows.net": "{{secrets/ipl/sp-client-id}}",
+          "fs.azure.account.oauth2.client.secret.<storage-account>.dfs.core.windows.net": "{{secrets/ipl/sp-client-secret}}",
+          "fs.azure.account.oauth2.client.endpoint.<storage-account>.dfs.core.windows.net": "https://login.microsoftonline.com/<tenant-id>/oauth2/token"
+        },
+        "spark_env_vars": {
+          "IPL_ENV": "azure",
+          "AZURE_STORAGE_ACCOUNT": "<storage-account>",
+          "JIRA_BASE_URL": "https://<yourorg>.atlassian.net",
+          "JIRA_EMAIL": "<you@example.com>",
+          "JIRA_PROJECT_KEY": "IPL",
+          "JIRA_API_TOKEN": "{{secrets/ipl/jira-api-token}}"
+        }
+      }
+    }
+  ]
+}
+
+################################################################
+# FILE: azure/provision.sh
+################################################################
+#!/usr/bin/env bash
+# Provision the Azure resources for the IPL pipeline. Review before running; resources cost money.
+#   SA=ipldatalake123 KV=ipl-kv-123 JIRA_API_TOKEN=... ./azure/provision.sh
+set -euo pipefail
+
+RG="${RG:-rg-ipl-data}"
+LOC="${LOC:-centralindia}"
+SA="${SA:?storage account name (3-24 lowercase letters/digits, globally unique)}"
+KV="${KV:?key vault name (globally unique)}"
+DBX="${DBX:-dbx-ipl}"
+
+az extension add --name databricks --upgrade --only-show-errors
+
+az group create -n "$RG" -l "$LOC"
+
+# ADLS Gen2 = storage account with hierarchical namespace
+az storage account create -n "$SA" -g "$RG" -l "$LOC" \
+  --sku Standard_LRS --kind StorageV2 --hns true --min-tls-version TLS1_2
+
+for c in raw bronze silver gold quarantine; do
+  az storage container create --account-name "$SA" -n "$c" --auth-mode login
+done
+
+az databricks workspace create -g "$RG" -n "$DBX" -l "$LOC" --sku standard
+
+az keyvault create -n "$KV" -g "$RG" -l "$LOC"
+if [[ -n "${JIRA_API_TOKEN:-}" ]]; then
+  az keyvault secret set --vault-name "$KV" -n jira-api-token --value "$JIRA_API_TOKEN" >/dev/null
+fi
+
+# Service principal the Spark cluster uses to read/write the lake
+SCOPE="$(az storage account show -n "$SA" -g "$RG" --query id -o tsv)"
+az ad sp create-for-rbac --name sp-ipl-pipeline \
+  --role "Storage Blob Data Contributor" --scopes "$SCOPE"
+
+cat <<EOF
+
+Next steps
+  1. Store the service principal's appId / password / tenant in Key Vault, then create a
+     Databricks secret scope named 'ipl' backed by it (keys: sp-client-id, sp-client-secret,
+     jira-api-token).
+  2. Upload matches.csv and deliveries.csv to the 'raw' container.
+  3. Build the wheel (python -m build), upload it, and create the job from azure/databricks_job.json.
+EOF
+
+################################################################
+# FILE: pyproject.toml
+################################################################
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ipl-pipeline"
+version = "0.1.0"
+description = "IPL analytics on Spark + Azure (ADLS Gen2 / Databricks) with Jira tracking"
+requires-python = ">=3.10"
+dependencies = ["requests"]
+
+[project.optional-dependencies]
+# Databricks provides Spark itself; install these only for local runs / CI.
+spark = ["pyspark>=3.5,<3.6"]
+sample = ["pandas"]
+dev = ["pyspark>=3.5,<3.6", "pandas", "pytest"]
+
+[project.scripts]
+ipl-pipeline = "ipl.run_pipeline:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+################################################################
+# FILE: sql/sample_queries.sql
+################################################################
+-- Register Gold tables once (Databricks SQL / Spark SQL on Delta):
+--   CREATE SCHEMA IF NOT EXISTS ipl;
+--   CREATE TABLE ipl.batting_leaderboard USING DELTA LOCATION 'abfss://gold@<account>.dfs.core.windows.net/batting_leaderboard';
+--   (repeat for the other tables)
+
+-- 1. Orange-cap race: top 5 run scorers per season
+SELECT season, batsman, runs, strike_rate, rank_in_season
+FROM ipl.batting_leaderboard
+WHERE rank_in_season <= 5
+ORDER BY season, rank_in_season;
+
+-- 2. Best death-overs bowlers (min 60 legal balls) - uses the delivery-level silver table
+-- SELECT bowler, ROUND(SUM(runs_conceded_bowler) / (SUM(CAST(is_legal AS INT)) / 6.0), 2) AS death_economy
+-- FROM ipl.deliveries WHERE phase = 'death' GROUP BY bowler HAVING SUM(CAST(is_legal AS INT)) >= 60
+-- ORDER BY death_economy LIMIT 10;
+
+-- 3. Does batting first help at each ground?
+SELECT venue, matches, avg_first_innings_score, chase_win_pct
+FROM ipl.venue_stats
+WHERE matches >= 5
+ORDER BY chase_win_pct DESC;
+
+-- 4. Is the toss worth winning, by decision?
+SELECT toss_decision, SUM(matches) AS matches,
+       ROUND(SUM(toss_winner_won) * 100.0 / SUM(matches), 2) AS toss_winner_won_pct
+FROM ipl.toss_impact
+GROUP BY toss_decision;
+
+-- 5. Team win % per season
+SELECT season, team, wins, matches, win_pct
+FROM ipl.team_season_summary
+ORDER BY season, win_pct DESC;
+
+################################################################
+# FILE: src/ipl/__init__.py
+################################################################
+
+################################################################
+# FILE: src/ipl/config.py
+################################################################
+"""Where the lake lives. Local folders by default, ADLS Gen2 when IPL_ENV=azure."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Paths:
+    raw: str
+    bronze: str
+    silver: str
+    gold: str
+    quarantine: str
+
+
+def get_paths() -> Paths:
+    if os.getenv("IPL_ENV", "local") == "azure":
+        account = os.environ["AZURE_STORAGE_ACCOUNT"]
+
+        def container(name: str) -> str:
+            return f"abfss://{name}@{account}.dfs.core.windows.net"
+
+        return Paths(
+            raw=container("raw"),
+            bronze=container("bronze"),
+            silver=container("silver"),
+            gold=container("gold"),
+            quarantine=container("quarantine"),
+        )
+
+    root = os.getenv("IPL_LOCAL_ROOT", "data")
+    return Paths(
+        raw=f"{root}/raw",
+        bronze=f"{root}/bronze",
+        silver=f"{root}/silver",
+        gold=f"{root}/gold",
+        quarantine=f"{root}/quarantine",
+    )
+
+
+def table_format() -> str:
+    """Delta on Azure, plain Parquet locally (no extra jars needed)."""
+    return os.getenv("IPL_TABLE_FORMAT") or (
+        "delta" if os.getenv("IPL_ENV") == "azure" else "parquet"
+    )
+
+################################################################
+# FILE: src/ipl/dq.py
+################################################################
+"""Data-quality gate that runs on Silver, before Gold is published."""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+
+from pyspark.sql import functions as F
+
+from ipl.io import read_table
+
+log = logging.getLogger(__name__)
+
+
+class DataQualityError(RuntimeError):
+    pass
+
+
+@dataclass
+class CheckResult:
+    name: str
+    passed: bool
+    detail: str
+
+
+def run_checks(matches, deliveries, quarantined_rows: int, raw_delivery_rows: int,
+               max_quarantine_ratio: float = 0.01) -> list[CheckResult]:
+    results: list[CheckResult] = []
+
+    n_matches = matches.count()
+    results.append(CheckResult("matches_not_empty", n_matches > 0, f"{n_matches} matches"))
+
+    dup_ids = n_matches - matches.select("id").distinct().count()
+    results.append(CheckResult("match_id_unique", dup_ids == 0, f"{dup_ids} duplicate ids"))
+
+    undated = matches.filter(F.col("match_date").isNull()).count()
+    results.append(CheckResult("match_date_parsed", undated == 0, f"{undated} unparsed dates"))
+
+    orphans = deliveries.filter(F.col("season").isNull()).count()
+    results.append(
+        CheckResult("deliveries_have_match", orphans == 0, f"{orphans} deliveries without a match")
+    )
+
+    over_limit = (
+        deliveries.filter(F.col("is_super_over") == 0)
+        .groupBy("match_id", "inning")
+        .agg(F.sum(F.col("is_legal").cast("int")).alias("legal"))
+        .filter(F.col("legal") > 120)
+        .count()
+    )
+    results.append(
+        CheckResult("max_120_legal_balls_per_innings", over_limit == 0, f"{over_limit} innings over 120")
+    )
+
+    ratio = quarantined_rows / max(raw_delivery_rows, 1)
+    results.append(
+        CheckResult(
+            "quarantine_ratio_below_threshold",
+            ratio <= max_quarantine_ratio,
+            f"{quarantined_rows}/{raw_delivery_rows} rows quarantined ({ratio:.2%})",
+        )
+    )
+    return results
+
+
+def run(spark, paths) -> None:
+    matches = read_table(spark, f"{paths.silver}/matches")
+    deliveries = read_table(spark, f"{paths.silver}/deliveries")
+    quarantined = read_table(spark, f"{paths.quarantine}/deliveries").count()
+    raw_rows = read_table(spark, f"{paths.bronze}/deliveries").count()
+
+    results = run_checks(matches, deliveries, quarantined, raw_rows)
+    for r in results:
+        log.info("DQ %-40s %s  %s", r.name, "PASS" if r.passed else "FAIL", r.detail)
+    failed = [r for r in results if not r.passed]
+    if failed:
+        raise DataQualityError("; ".join(f"{r.name}: {r.detail}" for r in failed))
+
+################################################################
+# FILE: src/ipl/io.py
+################################################################
+from __future__ import annotations
+
+from ipl.config import table_format
+
+
+def write_table(df, path: str) -> None:
+    """Full-refresh write. Fine at IPL scale; see README for the incremental/MERGE upgrade."""
+    fmt = table_format()
+    writer = df.write.format(fmt).mode("overwrite")
+    if fmt == "delta":
+        writer = writer.option("overwriteSchema", "true")
+    writer.save(path)
+
+
+def read_table(spark, path: str):
+    return spark.read.format(table_format()).load(path)
+
+################################################################
+# FILE: src/ipl/jira_notify.py
+################################################################
+"""Jira Cloud integration: payload builders, a small REST client and pipeline-failure reporting."""
+from __future__ import annotations
+
+import logging
+import os
+import traceback
+from typing import Sequence
+
+import requests
+
+log = logging.getLogger(__name__)
+
+FAILURE_LABEL = "ipl-pipeline"
+
+
+def adf(text: str) -> dict:
+    """Plain text -> Atlassian Document Format (required by the v3 API)."""
+    paragraphs = [
+        {"type": "paragraph", "content": [{"type": "text", "text": line}]}
+        for line in text.split("\n")
+        if line.strip()
+    ]
+    return {"type": "doc", "version": 1, "content": paragraphs or [{"type": "paragraph", "content": []}]}
+
+
+def build_issue_payload(
+    project_key: str,
+    summary: str,
+    description: str,
+    issue_type: str = "Task",
+    labels: Sequence[str] = (),
+    parent_key: str | None = None,
+) -> dict:
+    fields: dict = {
+        "project": {"key": project_key},
+        "summary": summary[:250],
+        "issuetype": {"name": issue_type},
+        "description": adf(description),
+        "labels": list(labels),
+    }
+    if parent_key:
+        fields["parent"] = {"key": parent_key}
+    return {"fields": fields}
+
+
+class JiraClient:
+    def __init__(self, base_url: str, email: str, api_token: str):
+        self.base_url = base_url.rstrip("/")
+        self.session = requests.Session()
+        self.session.auth = (email, api_token)
+        self.session.headers.update({"Accept": "application/json"})
+
+    @classmethod
+    def from_env(cls) -> "JiraClient | None":
+        url, email, token = (os.getenv(k) for k in ("JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN"))
+        return cls(url, email, token) if url and email and token else None
+
+    def create_issue(self, payload: dict) -> str:
+        r = self.session.post(f"{self.base_url}/rest/api/3/issue", json=payload, timeout=30)
+        r.raise_for_status()
+        return r.json()["key"]
+
+    def add_comment(self, issue_key: str, text: str) -> None:
+        r = self.session.post(
+            f"{self.base_url}/rest/api/3/issue/{issue_key}/comment",
+            json={"body": adf(text)},
+            timeout=30,
+        )
+        r.raise_for_status()
+
+    def find_open_issue(self, jql: str) -> str | None:
+        r = self.session.post(
+            f"{self.base_url}/rest/api/3/search/jql",
+            json={"jql": jql, "fields": ["summary"], "maxResults": 1},
+            timeout=30,
+        )
+        r.raise_for_status()
+        issues = r.json().get("issues", [])
+        return issues[0]["key"] if issues else None
+
+
+def report_failure(stage: str | None, exc: BaseException, run_id: str) -> str | None:
+    """Open (or comment on) one Jira bug per failing stage. Never raises - it must not mask the real error."""
+    try:
+        client = JiraClient.from_env()
+        project = os.getenv("JIRA_PROJECT_KEY")
+        if not client or not project:
+            log.warning("Jira not configured; skipping failure ticket for stage %s", stage)
+            return None
+
+        stage = stage or "unknown"
+        stage_label = f"{FAILURE_LABEL}-{stage}"
+        trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-3000:]
+        text = f"Run: {run_id}\nStage: {stage}\nError: {type(exc).__name__}: {exc}\n{trace}"
+
+        existing = client.find_open_issue(
+            f'project = "{project}" AND labels = "{stage_label}" AND statusCategory != Done'
+        )
+        if existing:
+            client.add_comment(existing, text)
+            return existing
+        payload = build_issue_payload(
+            project,
+            f"[IPL pipeline] {stage} stage failed",
+            text,
+            issue_type="Bug",
+            labels=[FAILURE_LABEL, stage_label],
+        )
+        return client.create_issue(payload)
+    except Exception:  # noqa: BLE001
+        log.exception("Could not report failure to Jira")
+        return None
+
+################################################################
+# FILE: src/ipl/jira_seed.py
+################################################################
+"""Create the project backlog (epics + stories) in Jira.
+
+Dry run by default:   python -m ipl.jira_seed
+Create for real:      python -m ipl.jira_seed --apply
+Needs JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_PROJECT_KEY.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+
+from ipl.jira_notify import JiraClient, build_issue_payload
+
+BACKLOG = [
+    {
+        "epic": "Azure foundation and ingestion",
+        "stories": [
+            ("Provision ADLS Gen2, Databricks and Key Vault", "Run azure/provision.sh; containers raw, bronze, silver, gold, quarantine."),
+            ("Land raw IPL CSVs in the raw container", "matches.csv and deliveries.csv uploaded (Kaggle IPL dataset or Cricsheet export)."),
+            ("Bronze ingestion with explicit schemas", "Typed read with lineage columns _ingested_at and _source_file."),
+        ],
+    },
+    {
+        "epic": "Cleansing and modelling (Silver)",
+        "stories": [
+            ("Standardise franchise names across seasons", "Map renamed franchises, e.g. Delhi Daredevils to Delhi Capitals."),
+            ("Quarantine invalid delivery rows", "Rows failing validation go to the quarantine container, not analytics."),
+            ("Derive delivery features", "Legal ball, balls faced, bowler runs, wicket credit, phase, boundaries."),
+            ("Derive match features", "Batting-first team, chase outcome, no-result flag."),
+        ],
+    },
+    {
+        "epic": "Analytics marts (Gold)",
+        "stories": [
+            ("Batting leaderboard per season", "Runs, strike rate, average, boundaries, rank."),
+            ("Bowling leaderboard per season", "Wickets, economy, average, strike rate, rank."),
+            ("Team season summary", "Wins, win %, toss wins, batting-first record."),
+            ("Phase run rate by team", "Powerplay, middle and death overs."),
+            ("Toss impact, venue stats and head-to-head", "Marts supporting the match-strategy questions."),
+        ],
+    },
+    {
+        "epic": "Quality, orchestration and observability",
+        "stories": [
+            ("Data-quality gate before Gold publish", "Uniqueness, referential integrity, ball-count and quarantine-ratio checks."),
+            ("Schedule the Databricks job", "Daily job from azure/databricks_job.json."),
+            ("Auto-create Jira bug on pipeline failure", "One open bug per failing stage; repeat failures add a comment."),
+            ("CI: unit tests on every push", "GitHub Actions running pytest including Spark transform tests."),
+        ],
+    },
+    {
+        "epic": "Reporting",
+        "stories": [
+            ("Dashboard on Gold tables", "Power BI or Databricks SQL dashboard: leaders, team form, venues."),
+        ],
+    },
+]
+
+
+def build_plan(project_key: str) -> list[dict]:
+    plan = []
+    for block in BACKLOG:
+        epic = build_issue_payload(
+            project_key, block["epic"], f"Epic: {block['epic']}", "Epic", labels=["ipl-pipeline"]
+        )
+        stories = [
+            build_issue_payload(project_key, title, desc, "Story", labels=["ipl-pipeline"])
+            for title, desc in block["stories"]
+        ]
+        plan.append({"epic": epic, "stories": stories})
+    return plan
+
+
+def apply_plan(client: JiraClient, plan: list[dict]) -> dict[str, list[str]]:
+    created: dict[str, list[str]] = {}
+    for block in plan:
+        epic_key = client.create_issue(block["epic"])
+        created[epic_key] = []
+        for story in block["stories"]:
+            story["fields"]["parent"] = {"key": epic_key}
+            created[epic_key].append(client.create_issue(story))
+    return created
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--apply", action="store_true", help="actually create the issues")
+    args = parser.parse_args(argv)
+
+    project = os.getenv("JIRA_PROJECT_KEY", "IPL")
+    plan = build_plan(project)
+
+    if not args.apply:
+        for block in plan:
+            print(f"EPIC  {block['epic']['fields']['summary']}")
+            for s in block["stories"]:
+                print(f"  - {s['fields']['summary']}")
+        print("\nDry run only. Re-run with --apply to create these in Jira.")
+        return
+
+    client = JiraClient.from_env()
+    if client is None:
+        raise SystemExit("Set JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN and JIRA_PROJECT_KEY")
+    for epic, stories in apply_plan(client, plan).items():
+        print(epic, "->", ", ".join(stories))
+
+
+if __name__ == "__main__":
+    main()
+
+################################################################
+# FILE: src/ipl/jobs/__init__.py
+################################################################
+
+################################################################
+# FILE: src/ipl/jobs/bronze.py
+################################################################
+"""Bronze: raw CSVs -> typed tables, untouched except for lineage columns."""
+from __future__ import annotations
+
+from pyspark.sql import functions as F
+
+from ipl.io import write_table
+from ipl.schemas import DELIVERIES_SCHEMA, MATCHES_SCHEMA
+
+
+def run(spark, paths) -> None:
+    for name, schema in (("matches", MATCHES_SCHEMA), ("deliveries", DELIVERIES_SCHEMA)):
+        df = (
+            spark.read.option("header", True)
+            .option("mode", "PERMISSIVE")
+            .schema(schema)
+            .csv(f"{paths.raw}/{name}.csv")
+            .withColumn("_ingested_at", F.current_timestamp())
+            .withColumn("_source_file", F.input_file_name())
+        )
+        write_table(df, f"{paths.bronze}/{name}")
+
+################################################################
+# FILE: src/ipl/jobs/gold.py
+################################################################
+"""Gold: analytics-ready marts. Each builder is a pure DataFrame -> DataFrame function."""
+from __future__ import annotations
+
+from pyspark.sql import DataFrame, Window, functions as F
+
+from ipl.io import read_table, write_table
+
+
+def _i(col: str):
+    return F.col(col).cast("int")
+
+
+def _regular(deliveries: DataFrame) -> DataFrame:
+    """Super overs are excluded from season statistics, as in official records."""
+    return deliveries.filter(F.col("is_super_over") == 0)
+
+
+def batting_leaderboard(deliveries: DataFrame) -> DataFrame:
+    d = _regular(deliveries)
+    base = d.groupBy("season", "batsman").agg(
+        F.countDistinct("match_id").alias("matches"),
+        F.sum("batsman_runs").alias("runs"),
+        F.sum(_i("is_ball_faced")).alias("balls_faced"),
+        F.sum(_i("is_four")).alias("fours"),
+        F.sum(_i("is_six")).alias("sixes"),
+    )
+    outs = (
+        d.filter(F.col("player_dismissed").isNotNull())
+        .groupBy("season", F.col("player_dismissed").alias("batsman"))
+        .agg(F.count(F.lit(1)).alias("dismissals"))
+    )
+    rank_window = Window.partitionBy("season").orderBy(F.desc("runs"))
+    return (
+        base.join(outs, ["season", "batsman"], "left")
+        .withColumn("dismissals", F.coalesce(F.col("dismissals"), F.lit(0)))
+        .withColumn(
+            "strike_rate",
+            F.when(F.col("balls_faced") > 0, F.round(F.col("runs") * 100.0 / F.col("balls_faced"), 2)),
+        )
+        .withColumn(
+            "average",
+            F.when(F.col("dismissals") > 0, F.round(F.col("runs") / F.col("dismissals"), 2)),
+        )
+        .withColumn("rank_in_season", F.dense_rank().over(rank_window))
+    )
+
+
+def bowling_leaderboard(deliveries: DataFrame) -> DataFrame:
+    d = _regular(deliveries)
+    base = d.groupBy("season", "bowler").agg(
+        F.countDistinct("match_id").alias("matches"),
+        F.sum(_i("is_legal")).alias("legal_balls"),
+        F.sum("runs_conceded_bowler").alias("runs_conceded"),
+        F.sum(_i("is_bowler_wicket")).alias("wickets"),
+    )
+    rank_window = Window.partitionBy("season").orderBy(
+        F.desc("wickets"), F.asc_nulls_last("economy")
+    )
+    return (
+        base.withColumn(
+            "economy",
+            F.when(
+                F.col("legal_balls") > 0,
+                F.round(F.col("runs_conceded") / (F.col("legal_balls") / 6.0), 2),
+            ),
+        )
+        .withColumn(
+            "bowling_average",
+            F.when(F.col("wickets") > 0, F.round(F.col("runs_conceded") / F.col("wickets"), 2)),
+        )
+        .withColumn(
+            "bowling_strike_rate",
+            F.when(F.col("wickets") > 0, F.round(F.col("legal_balls") / F.col("wickets"), 2)),
+        )
+        .withColumn("rank_in_season", F.dense_rank().over(rank_window))
+    )
+
+
+def team_season_summary(matches: DataFrame) -> DataFrame:
+    def side(team_col: str) -> DataFrame:
+        return matches.select(
+            "season", F.col("id").alias("match_id"), F.col(team_col).alias("team"),
+            "toss_winner", "winner", "bat_first_team",
+        )
+
+    def flag(cond):
+        return F.sum(F.when(cond, 1).otherwise(0))
+
+    long = side("team1").unionByName(side("team2"))
+    agg = long.groupBy("season", "team").agg(
+        F.count(F.lit(1)).alias("matches"),
+        flag(F.col("winner").isNull()).alias("no_results"),
+        flag(F.col("winner") == F.col("team")).alias("wins"),
+        flag(F.col("toss_winner") == F.col("team")).alias("toss_wins"),
+        flag(F.col("bat_first_team") == F.col("team")).alias("bat_first_matches"),
+        flag((F.col("bat_first_team") == F.col("team")) & (F.col("winner") == F.col("team"))).alias(
+            "bat_first_wins"
+        ),
+    )
+    completed = F.col("matches") - F.col("no_results")
+    return agg.withColumn(
+        "win_pct", F.when(completed > 0, F.round(F.col("wins") * 100.0 / completed, 2))
+    )
+
+
+def phase_run_rate(deliveries: DataFrame) -> DataFrame:
+    d = _regular(deliveries)
+    return (
+        d.groupBy("season", F.col("batting_team").alias("team"), "phase")
+        .agg(
+            F.sum("total_runs").alias("runs"),
+            F.sum(_i("is_legal")).alias("legal_balls"),
+            F.sum(_i("is_dismissal")).alias("wickets_lost"),
+        )
+        .withColumn(
+            "run_rate",
+            F.when(
+                F.col("legal_balls") > 0,
+                F.round(F.col("runs") / (F.col("legal_balls") / 6.0), 2),
+            ),
+        )
+    )
+
+
+def toss_impact(matches: DataFrame) -> DataFrame:
+    return (
+        matches.filter(F.col("winner").isNotNull())
+        .groupBy("season", "toss_decision")
+        .agg(
+            F.count(F.lit(1)).alias("matches"),
+            F.sum(F.when(F.col("toss_winner") == F.col("winner"), 1).otherwise(0)).alias(
+                "toss_winner_won"
+            ),
+        )
+        .withColumn(
+            "toss_winner_won_pct", F.round(F.col("toss_winner_won") * 100.0 / F.col("matches"), 2)
+        )
+    )
+
+
+def venue_stats(deliveries: DataFrame, matches: DataFrame) -> DataFrame:
+    first_innings = (
+        deliveries.filter((F.col("inning") == 1) & (F.col("is_super_over") == 0))
+        .groupBy("match_id", "venue")
+        .agg(F.sum("total_runs").alias("first_innings_runs"))
+    )
+    scoring = first_innings.groupBy("venue").agg(
+        F.count(F.lit(1)).alias("matches"),
+        F.round(F.avg("first_innings_runs"), 2).alias("avg_first_innings_score"),
+        F.max("first_innings_runs").alias("highest_first_innings_score"),
+    )
+    chase = (
+        matches.filter(F.col("winner").isNotNull())
+        .groupBy("venue")
+        .agg(
+            F.round(
+                F.avg(F.when(F.col("batting_first_won"), 0.0).otherwise(1.0)) * 100, 2
+            ).alias("chase_win_pct")
+        )
+    )
+    return scoring.join(chase, "venue", "left")
+
+
+def head_to_head(matches: DataFrame) -> DataFrame:
+    m = (
+        matches.filter(F.col("winner").isNotNull())
+        .withColumn("team_a", F.least("team1", "team2"))
+        .withColumn("team_b", F.greatest("team1", "team2"))
+    )
+    return m.groupBy("team_a", "team_b").agg(
+        F.count(F.lit(1)).alias("matches"),
+        F.sum(F.when(F.col("winner") == F.col("team_a"), 1).otherwise(0)).alias("team_a_wins"),
+        F.sum(F.when(F.col("winner") == F.col("team_b"), 1).otherwise(0)).alias("team_b_wins"),
+    )
+
+
+def player_of_match_leaders(matches: DataFrame) -> DataFrame:
+    return (
+        matches.filter(F.col("player_of_match").isNotNull())
+        .groupBy("player_of_match")
+        .agg(F.count(F.lit(1)).alias("awards"))
+        .orderBy(F.desc("awards"))
+    )
+
+
+def build_all(deliveries: DataFrame, matches: DataFrame) -> dict:
+    return {
+        "batting_leaderboard": batting_leaderboard(deliveries),
+        "bowling_leaderboard": bowling_leaderboard(deliveries),
+        "team_season_summary": team_season_summary(matches),
+        "phase_run_rate": phase_run_rate(deliveries),
+        "toss_impact": toss_impact(matches),
+        "venue_stats": venue_stats(deliveries, matches),
+        "head_to_head": head_to_head(matches),
+        "player_of_match_leaders": player_of_match_leaders(matches),
+    }
+
+
+def run(spark, paths) -> None:
+    deliveries = read_table(spark, f"{paths.silver}/deliveries").cache()
+    matches = read_table(spark, f"{paths.silver}/matches").cache()
+    for name, df in build_all(deliveries, matches).items():
+        write_table(df, f"{paths.gold}/{name}")
+
+################################################################
+# FILE: src/ipl/jobs/silver.py
+################################################################
+"""Silver: cleaned, conformed, enriched. Bad delivery rows go to quarantine, not into analytics."""
+from __future__ import annotations
+
+from pyspark.sql import DataFrame, functions as F
+
+from ipl.io import read_table, write_table
+from ipl.teams import canonical_team_col
+
+# Dismissals credited to the bowler (run outs, retired etc. are not).
+BOWLER_WICKET_KINDS = ["caught", "bowled", "lbw", "stumped", "caught and bowled", "hit wicket"]
+
+
+def _blank_to_null(df: DataFrame, cols) -> DataFrame:
+    for c in cols:
+        trimmed = F.trim(F.col(c))
+        df = df.withColumn(
+            c, F.when(trimmed == "", F.lit(None).cast("string")).otherwise(trimmed)
+        )
+    return df
+
+
+def clean_matches(df: DataFrame) -> DataFrame:
+    df = df.filter(F.col("id").isNotNull()).dropDuplicates(["id"])
+    df = _blank_to_null(
+        df,
+        ["city", "venue", "team1", "team2", "toss_winner", "toss_decision",
+         "result", "winner", "player_of_match", "umpire1", "umpire2"],
+    )
+    for c in ("team1", "team2", "toss_winner", "winner"):
+        df = df.withColumn(c, canonical_team_col(F.col(c)))
+
+    other_team = F.when(F.col("toss_winner") == F.col("team1"), F.col("team2")).otherwise(
+        F.col("team1")
+    )
+    return (
+        df.withColumn(
+            "match_date",
+            F.coalesce(
+                F.to_date("date", "yyyy-MM-dd"),
+                F.to_date("date", "dd-MM-yy"),
+                F.to_date("date", "dd-MM-yyyy"),
+            ),
+        )
+        .withColumn("season", F.substring("season", 1, 4).cast("int"))
+        .withColumn("toss_decision", F.lower(F.col("toss_decision")))
+        .withColumn(
+            "bat_first_team",
+            F.when(F.col("toss_decision") == "bat", F.col("toss_winner")).otherwise(other_team),
+        )
+        .withColumn("is_no_result", F.col("winner").isNull())
+        .withColumn(
+            "batting_first_won",
+            F.when(F.col("winner").isNull(), F.lit(None).cast("boolean")).otherwise(
+                F.col("winner") == F.col("bat_first_team")
+            ),
+        )
+        .select(
+            "id", "season", "match_date", "city", "venue", "team1", "team2",
+            "toss_winner", "toss_decision", "result", "dl_applied", "winner",
+            "win_by_runs", "win_by_wickets", "player_of_match", "bat_first_team",
+            "batting_first_won", "is_no_result", "umpire1", "umpire2",
+        )
+    )
+
+
+def clean_deliveries(deliveries: DataFrame, matches: DataFrame):
+    """Returns (valid_enriched, quarantined)."""
+    d = _blank_to_null(
+        deliveries,
+        ["batsman", "non_striker", "bowler", "player_dismissed", "dismissal_kind", "fielder"],
+    )
+    for c in ("batting_team", "bowling_team"):
+        d = d.withColumn(c, canonical_team_col(F.col(c)))
+    for c in ("wide_runs", "bye_runs", "legbye_runs", "noball_runs", "penalty_runs",
+              "batsman_runs", "extra_runs", "total_runs", "is_super_over"):
+        d = d.withColumn(c, F.coalesce(F.col(c), F.lit(0)))
+
+    is_valid = F.coalesce(
+        F.col("match_id").isNotNull()
+        & F.col("inning").isNotNull()
+        & F.col("over").between(1, 20)
+        & F.col("ball").isNotNull()
+        & F.col("batsman").isNotNull()
+        & F.col("bowler").isNotNull()
+        & (F.col("batsman_runs") >= 0)
+        & (F.col("total_runs") >= 0),
+        F.lit(False),
+    )
+    quarantined = d.filter(~is_valid)
+    valid = d.filter(is_valid).dropDuplicates(
+        ["match_id", "inning", "over", "ball", "is_super_over"]
+    )
+
+    valid = (
+        valid.withColumn("is_legal", (F.col("wide_runs") == 0) & (F.col("noball_runs") == 0))
+        .withColumn("is_ball_faced", F.col("wide_runs") == 0)
+        .withColumn(
+            "runs_conceded_bowler",
+            F.col("total_runs") - F.col("bye_runs") - F.col("legbye_runs") - F.col("penalty_runs"),
+        )
+        .withColumn("is_dismissal", F.col("player_dismissed").isNotNull())
+        .withColumn(
+            "is_bowler_wicket",
+            F.col("player_dismissed").isNotNull()
+            & F.lower(F.col("dismissal_kind")).isin(*BOWLER_WICKET_KINDS),
+        )
+        .withColumn("is_four", F.col("batsman_runs") == 4)
+        .withColumn("is_six", F.col("batsman_runs") == 6)
+        .withColumn(
+            "phase",
+            F.when(F.col("is_super_over") == 1, "super_over")
+            .when(F.col("over") <= 6, "powerplay")
+            .when(F.col("over") <= 15, "middle")
+            .otherwise("death"),
+        )
+    )
+
+    match_dim = matches.select(
+        F.col("id").alias("match_id"), "season", "match_date", "venue", "city"
+    )
+    enriched = valid.join(F.broadcast(match_dim), "match_id", "left")
+    return enriched, quarantined
+
+
+def run(spark, paths) -> None:
+    matches = clean_matches(read_table(spark, f"{paths.bronze}/matches"))
+    deliveries, quarantined = clean_deliveries(
+        read_table(spark, f"{paths.bronze}/deliveries"), matches
+    )
+    write_table(matches, f"{paths.silver}/matches")
+    write_table(deliveries, f"{paths.silver}/deliveries")
+    write_table(quarantined, f"{paths.quarantine}/deliveries")
+
+################################################################
+# FILE: src/ipl/run_pipeline.py
+################################################################
+"""Entry point.  python -m ipl.run_pipeline --stage all"""
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+from datetime import datetime, timezone
+
+from ipl.config import get_paths
+from ipl.jira_notify import report_failure
+
+log = logging.getLogger("ipl")
+
+# 'all' runs DQ between Silver and Gold so bad data never reaches published marts.
+ORDER = ["bronze", "silver", "dq", "gold"]
+
+
+def _stage_fn(name: str):
+    if name == "bronze":
+        from ipl.jobs import bronze as mod
+    elif name == "silver":
+        from ipl.jobs import silver as mod
+    elif name == "dq":
+        from ipl import dq as mod
+    else:
+        from ipl.jobs import gold as mod
+    return mod.run
+
+
+def main(argv=None) -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    parser = argparse.ArgumentParser(description="IPL medallion pipeline")
+    parser.add_argument("--stage", choices=["all", *ORDER], default="all")
+    args = parser.parse_args(argv)
+
+    run_id = os.getenv("IPL_RUN_ID") or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stages = ORDER if args.stage == "all" else [args.stage]
+    paths = get_paths()
+
+    from ipl.spark_session import get_spark
+
+    spark = get_spark()
+    current = None
+    try:
+        for current in stages:
+            log.info("Running stage %s (run %s)", current, run_id)
+            _stage_fn(current)(spark, paths)
+        log.info("Pipeline finished: %s", ", ".join(stages))
+    except Exception as exc:
+        ticket = report_failure(current, exc, run_id)
+        log.error("Stage %s failed (Jira: %s)", current, ticket or "not reported")
+        raise
+    finally:
+        spark.stop()
+
+
+if __name__ == "__main__":
+    main()
+
+################################################################
+# FILE: src/ipl/sample_data.py
+################################################################
+"""Synthetic IPL-style data generator (same layout as the Kaggle matches.csv / deliveries.csv).
+
+This is *fake* data for running the pipeline end to end without downloads. Replace
+data/raw/*.csv with the real dataset for real analysis.
+
+    python -m ipl.sample_data --out data/raw
+"""
+from __future__ import annotations
+
+import argparse
+import random
+from datetime import date, timedelta
+from pathlib import Path
+
+TEAMS = [
+    "Chennai Super Kings",
+    "Mumbai Indians",
+    "Kolkata Knight Riders",
+    "Delhi Capitals",
+    "Punjab Kings",
+    "Royal Challengers Bengaluru",
+    "Rajasthan Royals",
+    "Sunrisers Hyderabad",
+]
+VENUES = [
+    ("Wankhede Stadium", "Mumbai"),
+    ("MA Chidambaram Stadium", "Chennai"),
+    ("Eden Gardens", "Kolkata"),
+    ("Arun Jaitley Stadium", "Delhi"),
+    ("M Chinnaswamy Stadium", "Bengaluru"),
+    ("Rajiv Gandhi International Stadium", "Hyderabad"),
+    ("Sawai Mansingh Stadium", "Jaipur"),
+    ("Punjab Cricket Association Stadium", "Mohali"),
+]
+RUN_VALUES = [0, 1, 2, 3, 4, 6]
+RUN_WEIGHTS = {
+    "powerplay": [36, 30, 7, 1, 17, 9],
+    "middle": [38, 36, 9, 1, 11, 5],
+    "death": [28, 32, 9, 1, 13, 17],
+}
+WICKET_PROB = {"powerplay": 0.040, "middle": 0.045, "death": 0.060}
+DISMISSALS = ["caught", "bowled", "lbw", "run out", "stumped", "caught and bowled"]
+DISMISSAL_WEIGHTS = [62, 14, 8, 8, 5, 3]
+
+MATCH_COLUMNS = [
+    "id", "season", "city", "date", "team1", "team2", "toss_winner", "toss_decision",
+    "result", "dl_applied", "winner", "win_by_runs", "win_by_wickets",
+    "player_of_match", "venue", "umpire1", "umpire2",
+]
+DELIVERY_COLUMNS = [
+    "match_id", "inning", "batting_team", "bowling_team", "over", "ball", "batsman",
+    "non_striker", "bowler", "is_super_over", "wide_runs", "bye_runs", "legbye_runs",
+    "noball_runs", "penalty_runs", "batsman_runs", "extra_runs", "total_runs",
+    "player_dismissed", "dismissal_kind", "fielder",
+]
+
+
+def display_name(team: str, season: int) -> str:
+    """Names as they appeared in the data at the time (exercises the Silver rename mapping)."""
+    if team == "Delhi Capitals" and season < 2019:
+        return "Delhi Daredevils"
+    if team == "Punjab Kings":
+        return "Kings XI Punjab"
+    if team == "Royal Challengers Bengaluru":
+        return "Royal Challengers Bangalore"
+    return team
+
+
+def _phase(over: int) -> str:
+    return "powerplay" if over <= 6 else "middle" if over <= 15 else "death"
+
+
+def _roster() -> dict[str, list[str]]:
+    rosters = {}
+    for team in TEAMS:
+        code = "".join(w[0] for w in team.split())
+        rosters[team] = [f"{code} Player {i:02d}" for i in range(1, 12)]
+    return rosters
+
+
+def simulate_innings(rng, match_id, inning, batting, bowling, season, target, roster):
+    bat, bowl = roster[batting], roster[bowling]
+    bowlers = bowl[5:]
+    striker, non_striker, nxt = 0, 1, 2
+    runs = wickets = 0
+    rows: list[dict] = []
+    done = False
+
+    for over in range(1, 21):
+        bowler = rng.choice(bowlers)
+        ball_no = 0
+        legal = 0
+        phase = _phase(over)
+        while legal < 6:
+            ball_no += 1
+            row = dict.fromkeys(DELIVERY_COLUMNS, 0)
+            row.update(
+                match_id=match_id, inning=inning,
+                batting_team=display_name(batting, season),
+                bowling_team=display_name(bowling, season),
+                over=over, ball=ball_no, batsman=bat[striker], non_striker=bat[non_striker],
+                bowler=bowler, player_dismissed="", dismissal_kind="", fielder="",
+            )
+            roll = rng.random()
+            is_legal = True
+            wicket = False
+            if roll < 0.025:  # wide
+                is_legal = False
+                row["wide_runs"] = 1
+                row["extra_runs"] = 1
+            elif roll < 0.035:  # no ball (+ runs off the bat)
+                is_legal = False
+                row["noball_runs"] = 1
+                row["batsman_runs"] = rng.choices(RUN_VALUES, RUN_WEIGHTS[phase])[0]
+                row["extra_runs"] = 1
+            elif roll < 0.045:
+                row["bye_runs"] = 1
+                row["extra_runs"] = 1
+            elif roll < 0.060:
+                row["legbye_runs"] = 1
+                row["extra_runs"] = 1
+            elif rng.random() < WICKET_PROB[phase]:
+                wicket = True
+                kind = rng.choices(DISMISSALS, DISMISSAL_WEIGHTS)[0]
+                out_non_striker = kind == "run out" and rng.random() < 0.2
+                row["player_dismissed"] = bat[non_striker] if out_non_striker else bat[striker]
+                row["dismissal_kind"] = kind
+                if kind in ("caught", "run out", "stumped"):
+                    row["fielder"] = rng.choice(bowl)
+            else:
+                row["batsman_runs"] = rng.choices(RUN_VALUES, RUN_WEIGHTS[phase])[0]
+
+            row["total_runs"] = row["batsman_runs"] + row["extra_runs"]
+            runs += row["total_runs"]
+            rows.append(row)
+            if is_legal:
+                legal += 1
+
+            if wicket:
+                wickets += 1
+                if wickets >= 10:
+                    done = True
+                else:
+                    if row["player_dismissed"] == bat[striker]:
+                        striker = nxt
+                    else:
+                        non_striker = nxt
+                    nxt += 1
+            elif (row["batsman_runs"] + row["bye_runs"] + row["legbye_runs"]) % 2 == 1:
+                striker, non_striker = non_striker, striker
+
+            if target is not None and runs > target:
+                done = True
+            if done:
+                break
+        if done:
+            break
+        striker, non_striker = non_striker, striker
+    return rows, runs, wickets
+
+
+def _super_over(rng, match_id, bat_first, bat_second, season, roster):
+    rows, scores = [], []
+    for inning, (batting, bowling) in zip((3, 4), ((bat_first, bat_second), (bat_second, bat_first))):
+        total = 0
+        for ball in range(1, 7):
+            r = rng.choice([0, 1, 1, 2, 4, 6])
+            row = dict.fromkeys(DELIVERY_COLUMNS, 0)
+            row.update(
+                match_id=match_id, inning=inning,
+                batting_team=display_name(batting, season),
+                bowling_team=display_name(bowling, season),
+                over=1, ball=ball, batsman=roster[batting][0], non_striker=roster[batting][1],
+                bowler=roster[bowling][10], is_super_over=1, batsman_runs=r, total_runs=r,
+                player_dismissed="", dismissal_kind="", fielder="",
+            )
+            total += r
+            rows.append(row)
+        scores.append(total)
+    return rows, scores
+
+
+def generate(seed: int = 42, seasons=(2018, 2019, 2020), matches_per_season: int = 56):
+    import pandas as pd
+
+    rng = random.Random(seed)
+    roster = _roster()
+    matches, deliveries = [], []
+    match_id = 0
+
+    for season in seasons:
+        start = date(season, 3, 25)
+        for k in range(matches_per_season):
+            match_id += 1
+            t1, t2 = rng.sample(TEAMS, 2)
+            toss_winner = rng.choice([t1, t2])
+            decision = rng.choice(["bat", "field"])
+            other = t2 if toss_winner == t1 else t1
+            first = toss_winner if decision == "bat" else other
+            second = other if first == toss_winner else toss_winner
+            venue, city = rng.choice(VENUES)
+
+            row = dict.fromkeys(MATCH_COLUMNS, "")
+            row.update(
+                id=match_id, season=season, city=city,
+                date=(start + timedelta(days=k)).isoformat(),
+                team1=display_name(t1, season), team2=display_name(t2, season),
+                toss_winner=display_name(toss_winner, season), toss_decision=decision,
+                result="normal", dl_applied=0, win_by_runs=0, win_by_wickets=0,
+                venue=venue, umpire1=f"Umpire {rng.randint(1, 12)}", umpire2=f"Umpire {rng.randint(13, 24)}",
+            )
+
+            if rng.random() < 0.02:  # washed out
+                row["result"] = "no result"
+                matches.append(row)
+                continue
+
+            rows1, r1, _ = simulate_innings(rng, match_id, 1, first, second, season, None, roster)
+            rows2, r2, w2 = simulate_innings(rng, match_id, 2, second, first, season, r1, roster)
+            deliveries += rows1 + rows2
+
+            if r1 > r2:
+                winner = first
+                row["win_by_runs"] = r1 - r2
+            elif r2 > r1:
+                winner = second
+                row["win_by_wickets"] = 10 - w2
+            else:
+                so_rows, (s_second, s_first) = _super_over(rng, match_id, second, first, season, roster)
+                deliveries += so_rows
+                row["result"] = "tie"
+                winner = second if s_second > s_first else first
+            row["winner"] = display_name(winner, season)
+            row["player_of_match"] = rng.choice(roster[winner])
+            matches.append(row)
+
+    return (
+        pd.DataFrame(matches, columns=MATCH_COLUMNS),
+        pd.DataFrame(deliveries, columns=DELIVERY_COLUMNS),
+    )
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", default="data/raw")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args(argv)
+
+    matches, deliveries = generate(seed=args.seed)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    matches.to_csv(out / "matches.csv", index=False)
+    deliveries.to_csv(out / "deliveries.csv", index=False)
+    print(f"Wrote {len(matches)} matches and {len(deliveries)} deliveries to {out}/")
+
+
+if __name__ == "__main__":
+    main()
+
+################################################################
+# FILE: src/ipl/schemas.py
+################################################################
+"""Explicit raw schemas (Kaggle 'IPL complete dataset' layout: matches.csv + deliveries.csv)."""
+from pyspark.sql.types import IntegerType, StringType, StructField, StructType
+
+
+_MATCH_FIELDS = [
+    ("id", IntegerType()),
+    ("season", StringType()),
+    ("city", StringType()),
+    ("date", StringType()),
+    ("team1", StringType()),
+    ("team2", StringType()),
+    ("toss_winner", StringType()),
+    ("toss_decision", StringType()),
+    ("result", StringType()),
+    ("dl_applied", IntegerType()),
+    ("winner", StringType()),
+    ("win_by_runs", IntegerType()),
+    ("win_by_wickets", IntegerType()),
+    ("player_of_match", StringType()),
+    ("venue", StringType()),
+    ("umpire1", StringType()),
+    ("umpire2", StringType()),
+]
+
+_DELIVERY_FIELDS = [
+    ("match_id", IntegerType()),
+    ("inning", IntegerType()),
+    ("batting_team", StringType()),
+    ("bowling_team", StringType()),
+    ("over", IntegerType()),
+    ("ball", IntegerType()),
+    ("batsman", StringType()),
+    ("non_striker", StringType()),
+    ("bowler", StringType()),
+    ("is_super_over", IntegerType()),
+    ("wide_runs", IntegerType()),
+    ("bye_runs", IntegerType()),
+    ("legbye_runs", IntegerType()),
+    ("noball_runs", IntegerType()),
+    ("penalty_runs", IntegerType()),
+    ("batsman_runs", IntegerType()),
+    ("extra_runs", IntegerType()),
+    ("total_runs", IntegerType()),
+    ("player_dismissed", StringType()),
+    ("dismissal_kind", StringType()),
+    ("fielder", StringType()),
+]
+
+MATCHES_SCHEMA = StructType([StructField(n, t, True) for n, t in _MATCH_FIELDS])
+DELIVERIES_SCHEMA = StructType([StructField(n, t, True) for n, t in _DELIVERY_FIELDS])
+
+################################################################
+# FILE: src/ipl/spark_session.py
+################################################################
+from __future__ import annotations
+
+import os
+
+from ipl.config import table_format
+
+
+def get_spark(app_name: str = "ipl-pipeline"):
+    from pyspark.sql import SparkSession
+
+    builder = (
+        SparkSession.builder.appName(app_name)
+        .config("spark.sql.session.timeZone", "UTC")
+        .config("spark.sql.legacy.timeParserPolicy", "CORRECTED")
+        .config("spark.sql.shuffle.partitions", os.getenv("IPL_SHUFFLE_PARTITIONS", "8"))
+    )
+
+    if os.getenv("IPL_ENV", "local") != "azure":
+        builder = builder.master(os.getenv("IPL_SPARK_MASTER", "local[*]"))
+
+    if table_format() == "delta":
+        builder = builder.config(
+            "spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension"
+        ).config(
+            "spark.sql.catalog.spark_catalog",
+            "org.apache.spark.sql.delta.catalog.DeltaCatalog",
+        )
+        try:  # only needed outside Databricks
+            from delta import configure_spark_with_delta_pip
+
+            return configure_spark_with_delta_pip(builder).getOrCreate()
+        except ImportError:
+            pass
+
+    # Service-principal access to ADLS Gen2 when running outside Databricks.
+    # (On Databricks, set these in the cluster's Spark config instead - see azure/databricks_job.json.)
+    account = os.getenv("AZURE_STORAGE_ACCOUNT")
+    if account and os.getenv("AZURE_CLIENT_ID"):
+        host = f"{account}.dfs.core.windows.net"
+        tenant = os.environ["AZURE_TENANT_ID"]
+        builder = (
+            builder.config(f"spark.hadoop.fs.azure.account.auth.type.{host}", "OAuth")
+            .config(
+                f"spark.hadoop.fs.azure.account.oauth.provider.type.{host}",
+                "org.apache.hadoop.fs.azurebfs.oauth2.ClientCredsTokenProvider",
+            )
+            .config(
+                f"spark.hadoop.fs.azure.account.oauth2.client.id.{host}",
+                os.environ["AZURE_CLIENT_ID"],
+            )
+            .config(
+                f"spark.hadoop.fs.azure.account.oauth2.client.secret.{host}",
+                os.environ["AZURE_CLIENT_SECRET"],
+            )
+            .config(
+                f"spark.hadoop.fs.azure.account.oauth2.client.endpoint.{host}",
+                f"https://login.microsoftonline.com/{tenant}/oauth2/token",
+            )
+        )
+
+    return builder.getOrCreate()
+
+################################################################
+# FILE: src/ipl/teams.py
+################################################################
+"""Franchise renames, so one team is one team across seasons."""
+from __future__ import annotations
+
+TEAM_ALIASES = {
+    "Delhi Daredevils": "Delhi Capitals",
+    "Kings XI Punjab": "Punjab Kings",
+    "Royal Challengers Bangalore": "Royal Challengers Bengaluru",
+    "Rising Pune Supergiant": "Rising Pune Supergiants",
+    "Pune Warriors": "Pune Warriors India",
+}
+
+
+def canonical_team(name: str | None) -> str | None:
+    """Pure-Python version (used in tests and the sample-data generator)."""
+    if name is None:
+        return None
+    cleaned = " ".join(name.split())
+    return TEAM_ALIASES.get(cleaned, cleaned)
+
+
+def canonical_team_col(col):
+    """Spark column version of canonical_team."""
+    from pyspark.sql import functions as F
+
+    mapping = F.create_map(
+        *[F.lit(x) for pair in TEAM_ALIASES.items() for x in pair]
+    )
+    cleaned = F.trim(F.regexp_replace(col, r"\s+", " "))
+    return F.coalesce(mapping[cleaned], cleaned)
+
+################################################################
+# FILE: tests/test_sample_data.py
+################################################################
+import pytest
+
+pd = pytest.importorskip("pandas")
+
+from ipl.sample_data import DELIVERY_COLUMNS, MATCH_COLUMNS, generate  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def data():
+    return generate(seed=7, seasons=(2018, 2019), matches_per_season=12)
+
+
+def test_columns_and_sizes(data):
+    matches, deliveries = data
+    assert list(matches.columns) == MATCH_COLUMNS
+    assert list(deliveries.columns) == DELIVERY_COLUMNS
+    assert len(matches) == 24
+    assert len(deliveries) > 24 * 150
+
+
+def test_deterministic():
+    a = generate(seed=1, seasons=(2018,), matches_per_season=3)[1]
+    b = generate(seed=1, seasons=(2018,), matches_per_season=3)[1]
+    assert a.equals(b)
+
+
+def test_run_arithmetic_and_ball_limits(data):
+    _, d = data
+    assert (d["total_runs"] == d["batsman_runs"] + d["extra_runs"]).all()
+    regular = d[d["is_super_over"] == 0]
+    legal = regular[(regular["wide_runs"] == 0) & (regular["noball_runs"] == 0)]
+    per_innings = legal.groupby(["match_id", "inning"]).size()
+    assert per_innings.max() <= 120
+    assert regular["over"].between(1, 20).all()
+
+
+def test_ball_keys_unique(data):
+    _, d = data
+    assert not d.duplicated(["match_id", "inning", "over", "ball", "is_super_over"]).any()
+
+
+def test_winner_consistent_with_scores(data):
+    m, d = data
+    totals = d[d["is_super_over"] == 0].groupby(["match_id", "inning"])["total_runs"].sum()
+    for _, row in m[m["result"] == "normal"].iterrows():
+        if row["win_by_runs"] > 0:
+            assert totals[(row["id"], 1)] - totals[(row["id"], 2)] == row["win_by_runs"]
+        else:
+            assert totals[(row["id"], 2)] > totals[(row["id"], 1)]
+            assert 1 <= row["win_by_wickets"] <= 10
+
+
+def test_old_franchise_names_present(data):
+    m, _ = data
+    names = set(m["team1"]) | set(m["team2"])
+    assert {"Kings XI Punjab", "Royal Challengers Bangalore"} & names
+
+################################################################
+# FILE: tests/test_spark_transforms.py
+################################################################
+"""Spark transform tests. Skipped automatically when PySpark isn't installed."""
+import pytest
+
+pytest.importorskip("pyspark")
+
+from pyspark.sql import SparkSession  # noqa: E402
+
+from ipl.jobs import gold, silver  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def spark():
+    s = (
+        SparkSession.builder.master("local[1]")
+        .appName("ipl-tests")
+        .config("spark.sql.shuffle.partitions", "1")
+        .config("spark.sql.legacy.timeParserPolicy", "CORRECTED")
+        .getOrCreate()
+    )
+    yield s
+    s.stop()
+
+
+def test_clean_matches_renames_and_bat_first(spark):
+    rows = [
+        (1, "2018", "Delhi", "2018-04-01", "Delhi Daredevils", "Kings XI Punjab",
+         "Kings XI Punjab", "Field", "normal", 0, "Delhi Daredevils", 10, 0, "P1", " Arun Jaitley Stadium ", "u1", "u2"),
+        (2, "2019", "Mohali", "2019-04-02", "Punjab Kings", "Delhi Capitals",
+         "Delhi Capitals", "bat", "no result", 0, "", 0, 0, "", "PCA", "u1", "u2"),
+    ]
+    cols = ["id", "season", "city", "date", "team1", "team2", "toss_winner", "toss_decision", "result",
+            "dl_applied", "winner", "win_by_runs", "win_by_wickets", "player_of_match", "venue", "umpire1", "umpire2"]
+    out = {r["id"]: r for r in silver.clean_matches(spark.createDataFrame(rows, cols)).collect()}
+
+    assert out[1]["team1"] == "Delhi Capitals" and out[1]["team2"] == "Punjab Kings"
+    assert out[1]["bat_first_team"] == "Delhi Capitals"  # Punjab won toss and fielded
+    assert out[1]["batting_first_won"] is True
+    assert out[1]["venue"] == "Arun Jaitley Stadium"
+    assert out[2]["is_no_result"] is True and out[2]["batting_first_won"] is None
+
+
+def test_batting_leaderboard(spark):
+    cols = ["season", "match_id", "batsman", "batsman_runs", "is_ball_faced", "is_four", "is_six",
+            "player_dismissed", "is_super_over"]
+    rows = [
+        (2020, 1, "A", 4, True, True, False, None, 0),
+        (2020, 1, "A", 6, True, False, True, None, 0),
+        (2020, 1, "A", 0, False, False, False, None, 0),  # wide: no ball faced
+        (2020, 1, "A", 0, True, False, False, "A", 0),
+        (2020, 1, "A", 6, True, False, True, None, 1),  # super over ignored
+        (2020, 1, "B", 1, True, False, False, None, 0),
+    ]
+    out = {r["batsman"]: r for r in gold.batting_leaderboard(spark.createDataFrame(rows, cols)).collect()}
+    a = out["A"]
+    assert (a["runs"], a["balls_faced"], a["fours"], a["sixes"], a["dismissals"]) == (10, 3, 1, 1, 1)
+    assert a["strike_rate"] == 333.33 and a["average"] == 10.0
+    assert a["rank_in_season"] == 1 and out["B"]["rank_in_season"] == 2
+
+################################################################
+# FILE: tests/test_teams_and_jira.py
+################################################################
+from ipl import jira_notify, jira_seed
+from ipl.teams import canonical_team
+
+
+def test_canonical_team():
+    assert canonical_team("Delhi Daredevils") == "Delhi Capitals"
+    assert canonical_team("  Kings XI   Punjab ") == "Punjab Kings"
+    assert canonical_team("Mumbai Indians") == "Mumbai Indians"
+    assert canonical_team(None) is None
+
+
+def test_issue_payload_with_parent_and_adf():
+    p = jira_notify.build_issue_payload("IPL", "x" * 300, "line1\n\nline2", "Story", ["a"], parent_key="IPL-1")
+    f = p["fields"]
+    assert len(f["summary"]) == 250
+    assert f["parent"] == {"key": "IPL-1"}
+    assert f["issuetype"] == {"name": "Story"}
+    assert [c["content"][0]["text"] for c in f["description"]["content"]] == ["line1", "line2"]
+
+
+def test_backlog_plan_shape():
+    plan = jira_seed.build_plan("IPL")
+    assert len(plan) == len(jira_seed.BACKLOG)
+    assert all(b["epic"]["fields"]["issuetype"]["name"] == "Epic" for b in plan)
+    assert all(s["fields"]["issuetype"]["name"] == "Story" for b in plan for s in b["stories"])
+
+
+class FakeClient:
+    def __init__(self, existing=None):
+        self.existing, self.created, self.comments = existing, [], []
+
+    def find_open_issue(self, jql):
+        self.jql = jql
+        return self.existing
+
+    def create_issue(self, payload):
+        self.created.append(payload)
+        return "IPL-99"
+
+    def add_comment(self, key, text):
+        self.comments.append((key, text))
+
+
+def test_apply_plan_links_stories_to_epics():
+    class Seq(FakeClient):
+        n = 0
+
+        def create_issue(self, payload):
+            Seq.n += 1
+            self.created.append(payload)
+            return f"IPL-{Seq.n}"
+
+    client = Seq()
+    created = jira_seed.apply_plan(client, jira_seed.build_plan("IPL"))
+    first_epic = next(iter(created))
+    child = client.created[1]
+    assert child["fields"]["parent"] == {"key": first_epic}
+
+
+def test_report_failure_creates_then_comments(monkeypatch):
+    monkeypatch.setenv("JIRA_PROJECT_KEY", "IPL")
+    fake = FakeClient()
+    monkeypatch.setattr(jira_notify.JiraClient, "from_env", classmethod(lambda cls: fake))
+    assert jira_notify.report_failure("silver", ValueError("boom"), "run1") == "IPL-99"
+    assert fake.created[0]["fields"]["issuetype"] == {"name": "Bug"}
+    assert "ipl-pipeline-silver" in fake.created[0]["fields"]["labels"]
+
+    fake2 = FakeClient(existing="IPL-5")
+    monkeypatch.setattr(jira_notify.JiraClient, "from_env", classmethod(lambda cls: fake2))
+    assert jira_notify.report_failure("silver", ValueError("boom"), "run2") == "IPL-5"
+    assert fake2.comments and not fake2.created
+
+
+def test_report_failure_without_config_is_noop(monkeypatch):
+    for k in ("JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN", "JIRA_PROJECT_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    assert jira_notify.report_failure("gold", RuntimeError("x"), "r") is None
